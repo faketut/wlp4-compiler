@@ -946,7 +946,7 @@ static void emitProcedure(CodeGen& cg, const Node* p, const string& /*label*/, b
 int main() {
   Parser par; unique_ptr<Node> root = par.parseOne();
   if (!root) {
-    cerr << "ERROR: could not parse input" << endl;
+    cerr << "ERROR: could not parse input" << '\n';
     return 1;
   }
   const Node* ps = (root->kind == "start") ? root->child(1) : root.get();

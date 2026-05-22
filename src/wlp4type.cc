@@ -93,7 +93,7 @@ struct Parser {
 
 // --- Semantic analysis ---
 static void reportError() {
-  cerr << "ERROR" << endl;
+  cerr << "ERROR\n";
 }
 
 // Get type from dcl subtree: type LONG [STAR] -> "long" or "long*"
