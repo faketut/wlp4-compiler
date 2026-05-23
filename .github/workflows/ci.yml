@@ -34,3 +34,24 @@ jobs:
 
       - name: Run regression suite
         run: bash scripts/run-tests.sh
+
+      - name: CMake configure + build (smoke test)
+        run: |
+          sudo apt-get install -y -qq cmake
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DWLP4_WERROR=ON
+          cmake --build build -j
+
+      - name: Benchmark vs wlp4c
+        run: |
+          bash tools/bench.sh > /tmp/benchmark.csv 2> /tmp/benchmark.summary
+          echo '## Benchmark vs wlp4c' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/benchmark.summary >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -5 /tmp/benchmark.csv
+
+      - name: Upload benchmark CSV
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-csv
+          path: /tmp/benchmark.csv
