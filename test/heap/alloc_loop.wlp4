@@ -1,0 +1,17 @@
+long wain(long a, long b) {
+  long* p = NULL;
+  long i = 0;
+  long sum = 0;
+  p = new long[5];
+  while (i < 5) {
+    *(p + i) = i + a;
+    i = i + 1;
+  }
+  i = 0;
+  while (i < 5) {
+    sum = sum + *(p + i);
+    i = i + 1;
+  }
+  delete [] p;
+  return sum + b;
+}

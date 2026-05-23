@@ -1,0 +1,8 @@
+long wain(long* a, long b) {
+  long x = 0;
+  long y = 0;
+  x = *a;
+  y = b;
+  *a = x + y;
+  return *a;
+}

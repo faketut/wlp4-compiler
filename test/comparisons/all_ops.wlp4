@@ -1,0 +1,8 @@
+long wain(long a, long b) {
+  long r = 0;
+  if (a == b) { r = r + 1; } else { r = r + 0; }
+  if (a != b) { r = r + 2; } else { r = r + 0; }
+  if (a <= b) { r = r + 4; } else { r = r + 0; }
+  if (a >= b) { r = r + 8; } else { r = r + 0; }
+  return r;
+}

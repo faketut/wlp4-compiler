@@ -1,0 +1,9 @@
+long wain(long a, long b) {
+  long i = 0;
+  long sum = 0;
+  while (i < a) {
+    sum = sum + i;
+    i = i + 1;
+  }
+  return sum + b;
+}

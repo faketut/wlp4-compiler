@@ -1,0 +1,3 @@
+long wain(long a, long b) {
+  return a + b * 3 - a / 1;
+}

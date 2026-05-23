@@ -1,0 +1,13 @@
+long wain(long a, long b) {
+  long r = 0;
+  if (a > 0) {
+    if (b > 0) {
+      if (a > b) { r = 1; } else { r = 2; }
+    } else {
+      r = 3;
+    }
+  } else {
+    r = 4;
+  }
+  return r;
+}

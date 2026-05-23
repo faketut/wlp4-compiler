@@ -1,0 +1,5 @@
+long inc(long n) { return n + 1; }
+long dbl(long n) { return n * 2; }
+long wain(long a, long b) {
+  return dbl(inc(a)) + inc(dbl(b));
+}

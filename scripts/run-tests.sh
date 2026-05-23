@@ -1,192 +1,212 @@
 #!/usr/bin/env bash
-# wlp4-compiler — regression suite for the corpus under this repo’s test/ directory.
-# Usage: bash scripts/run_tests.sh   (from any working directory)
+# Regression suite for C-class-compiler.
 #
-# Requires executables in $REPO_ROOT/bin only: wlp4scan, wlp4parse, wlp4type, wlp4gen,
-#   linkasm, arm64emu, wlp4c, linker-striparmcom.
-# Optional env: WLP4GEN_CC, ALLOC_COM, PRINT_COM
+# On Linux: builds wlp4{scan,parse,type,gen} into bin_linux/ from src/,
+#           runs the corpus through bin_ref/* (Linux x86-64 ELF reference
+#           toolchain) and compares x0 against bin_ref/wlp4c.
+# On macOS: re-execs itself inside the colima x86_64 Linux VM, since
+#           bin_ref/* are Linux ELF binaries.
+#
+# Requirements:
+#   Linux:  g++ (C++17), bin_ref/* present.
+#   macOS:  brew install colima lima-additional-guestagents qemu; then
+#           `colima start --arch x86_64 --cpu 2 --memory 4 --disk 20`.
+#
+# Exit 0 if all tests pass, 1 if any fail, 2 on setup error.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT"
 
-# Test corpus: only *.wlp4 / *.wlp4ti and test/expected/ (see README).
-TEST_DIR="$REPO_ROOT/test"
-if [[ ! -d "$TEST_DIR" ]]; then
-  echo "run_tests.sh: missing test directory: $TEST_DIR" >&2
-  exit 1
+# --- Cross-platform: re-exec into colima on macOS -----------------------------
+if [[ "$(uname)" == "Darwin" ]]; then
+  if ! command -v colima >/dev/null 2>&1; then
+    echo "run-tests.sh: macOS detected but 'colima' not installed." >&2
+    echo "  brew install colima lima-additional-guestagents qemu" >&2
+    exit 2
+  fi
+  if ! colima status >/dev/null 2>&1; then
+    echo "run-tests.sh: starting colima x86_64 VM..." >&2
+    colima start --arch x86_64 --cpu 2 --memory 4 --disk 20 >&2 || exit 2
+  fi
+  exec colima ssh -- bash -lc "cd '$ROOT' && bash scripts/run-tests.sh"
 fi
 
-cd "$TEST_DIR" || exit 1
-
-PATH="$REPO_ROOT/bin:$PATH"
-
-# Resolve tools only from repo bin/ (not PATH elsewhere).
-_local_tool() {
-  local p="$REPO_ROOT/bin/$1"
-  [[ -x "$p" ]] && printf '%s' "$p" || printf '%s' ""
-}
-LINKASM="$(_local_tool linkasm)"
-ARM64EMU="$(_local_tool arm64emu)"
-WLP4C="$(_local_tool wlp4c)"
-LINKER_STRIP="$(_local_tool linker-striparmcom)"
-
-[[ -n "$LINKASM" && -n "$ARM64EMU" && -n "$WLP4C" ]] || {
-  echo "run_tests.sh: install linkasm, arm64emu, wlp4c in $REPO_ROOT/bin" >&2
-  exit 1
-}
-
-ALLOC_COM="${ALLOC_COM:-$REPO_ROOT/lib/alloc.com}"
-PRINT_COM="${PRINT_COM:-$REPO_ROOT/lib/print.com}"
-
-if [[ -n "${WLP4GEN_CC:-}" ]]; then
-  :
-elif [[ -f "$REPO_ROOT/src/wlp4gen.cc" ]]; then
-  WLP4GEN_CC="$REPO_ROOT/src/wlp4gen.cc"
-else
-  echo "run_tests.sh: set WLP4GEN_CC or add src/wlp4gen.cc" >&2
-  exit 1
+# --- Linux native path --------------------------------------------------------
+BIN=bin_linux
+mkdir -p "$BIN"
+need_build=0
+for t in wlp4scan wlp4parse wlp4type wlp4gen; do
+  if [[ ! -x "$BIN/$t" || "src/$t.cc" -nt "$BIN/$t" ]]; then
+    need_build=1
+    break
+  fi
+done
+if [[ $need_build -eq 1 ]]; then
+  echo "Building wlp4{scan,parse,type,gen} -> $BIN/ ..."
+  for t in wlp4scan wlp4parse wlp4type wlp4gen; do
+    g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -o "$BIN/$t" "src/$t.cc" || exit 2
+  done
 fi
+chmod +x bin_ref/* lib/*.com 2>/dev/null || true
 
-strip_emulator() {
-  awk '/^Program exited normally\./ {exit} {print}'
+WLP4SCAN="$BIN/wlp4scan"
+WLP4PARSE="$BIN/wlp4parse"
+WLP4TYPE="$BIN/wlp4type"
+WLP4GEN="$BIN/wlp4gen"
+LINKASM=bin_ref/linkasm
+ARM64EMU=bin_ref/arm64emu
+WLP4C=bin_ref/wlp4c
+# linker-striparmcom is Linux ELF and lives in bin/ (CS241-provided)
+LINKER_STRIP=bin/linker-striparmcom
+ALLOC_COM=lib/alloc.com
+PRINT_COM=lib/print.com
+
+for f in "$LINKASM" "$ARM64EMU" "$WLP4C"; do
+  [[ -x "$f" ]] || { echo "missing or non-executable: $f" >&2; exit 2; }
+done
+
+strip_emu() { awk '/^Program exited normally\./ {exit} {print}'; }
+x0() { grep '^x0:' "$1" | head -1; }
+
+PASS=0; FAIL=0; SKIP=0
+FAILS=()
+
+# Test table format: "name|relative-path|emu_mode|space-separated args"
+# emu_mode is "-a" for array-mode wain (long* first param), "" otherwise.
+TESTS=(
+  "proc|procedures/proc.wlp4||0 0"
+  "no_param|procedures/no_param_proc.wlp4||0 0"
+  "recursive|procedures/recursive.wlp4||5 0"
+  "two_arg|procedures/two_arg_proc.wlp4||3 4"
+  "four_args|procedures/four_args.wlp4||10 20"
+  "six_args|procedures/six_args.wlp4||100 200"
+  "eight_args|procedures/eight_args.wlp4||10 20"
+  "nested_call|procedures/nested_call.wlp4||3 4"
+  "wain_ptr|pointers/wain_ptr.wlp4|-a|241 241 241"
+  "addr_of|pointers/addr_of.wlp4||0 0"
+  "deref_write|pointers/deref_write.wlp4||7 0"
+  "star_assign|pointers/star_assign.wlp4|-a|99 41"
+  "addr_of_local|pointers/addr_of_local.wlp4||3 4"
+  "ptr_ptr_sub|arithmetic/ptr_ptr_sub.wlp4|-a|0 1 2 3 4"
+  "ptr_arith_sub|arithmetic/ptr_arith_sub.wlp4|-a|0 1 2 3 4"
+  "div_mod|arithmetic/div_mod.wlp4||100 7"
+  "precedence|arithmetic/precedence.wlp4||5 6"
+  "while_ptr|comparisons/while_ptr.wlp4|-a|0 1 2 3 4"
+  "if_ptr_cmp|comparisons/if_ptr_cmp.wlp4|-a|0 1 2 3 4"
+  "while_scan|comparisons/while_scan.wlp4|-a|1 2 3 4 5"
+  "while_count|comparisons/while_count.wlp4||5 100"
+  "all_ops|comparisons/all_ops.wlp4||7 7"
+  "nested_if|comparisons/nested_if.wlp4||5 3"
+)
+
+# Heap tests: name|path|args -- linked with alloc.com via linker-striparmcom.
+HEAP_TESTS=(
+  "alloc_basic|heap/alloc_basic.wlp4|10 20"
+  "alloc_loop|heap/alloc_loop.wlp4|5 100"
+)
+
+frontend() {
+  "$WLP4SCAN" <"$1" 2>/dev/null | "$WLP4PARSE" 2>/dev/null | "$WLP4TYPE" 2>/dev/null
 }
 
-# Compare x0 only (reference compiler may use a different frame layout).
-compare_x0() {
-  grep '^x0:' "$1" | head -1 >"$TEST_DIR/our.x0"
-  grep '^x0:' "$2" | head -1 >"$TEST_DIR/ref.x0"
-  diff -q "$TEST_DIR/ref.x0" "$TEST_DIR/our.x0" >/dev/null 2>&1
+run_test() {
+  local name="$1" src="$2" mode="$3" args_str="$4"
+  read -r -a args <<< "$args_str"
+  local emu=("$ARM64EMU")
+  [[ -n "$mode" ]] && emu+=("$mode")
+
+  printf '  %-18s ' "$name"
+  if ! frontend "test/$src" > /tmp/got.wlp4ti; then
+    echo "SKIP (frontend)"; SKIP=$((SKIP+1)); return
+  fi
+  [[ -s /tmp/got.wlp4ti ]] || { echo "SKIP (empty wlp4ti)"; SKIP=$((SKIP+1)); return; }
+
+  if ! "$WLP4GEN" </tmp/got.wlp4ti 2>/dev/null | "$LINKASM" >/tmp/our.com 2>/dev/null; then
+    echo "FAIL (wlp4gen/linkasm)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return
+  fi
+  [[ -s /tmp/our.com ]] || { echo "FAIL (empty .com)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
+
+  "${emu[@]}" /tmp/our.com "${args[@]}" 2>&1 | strip_emu > /tmp/our.out
+
+  if ! "$WLP4C" <"test/$src" >/tmp/ref.bin 2>/dev/null; then
+    echo "SKIP (wlp4c)"; SKIP=$((SKIP+1)); return
+  fi
+  "${emu[@]}" /tmp/ref.bin "${args[@]}" 2>&1 | strip_emu > /tmp/ref.out
+
+  local our_x0 ref_x0
+  our_x0=$(x0 /tmp/our.out); ref_x0=$(x0 /tmp/ref.out)
+  if [[ "$our_x0" == "$ref_x0" ]]; then
+    echo "PASS  $our_x0"; PASS=$((PASS+1))
+  else
+    echo "FAIL  ref=$ref_x0 our=$our_x0"; FAIL=$((FAIL+1)); FAILS+=("$name")
+  fi
 }
 
-wlp4ti_pipeline() {
-  wlp4scan <"$1" | wlp4parse | wlp4type
-}
+run_heap() {
+  local name="$1" src="$2" args_str="$3"
+  read -r -a args <<< "$args_str"
 
-run_compare_ref() {
-  local name="$1" src="$2" emu_mode="${3:-}"
-  shift 3
-  local emu_args=("$@")
-  echo "  --- $name"
-  if ! wlp4ti_pipeline "$TEST_DIR/$src" >"$TEST_DIR/got.wlp4ti" 2>/dev/null; then
-    echo "  SKIP $name (scan/parse/type failed)"
-    return 2
+  printf '  %-18s ' "$name"
+  if [[ ! -x "$LINKER_STRIP" ]]; then echo "SKIP (no linker-striparmcom)"; SKIP=$((SKIP+1)); return; fi
+  if [[ ! -f "$ALLOC_COM" ]]; then echo "SKIP (no alloc.com)"; SKIP=$((SKIP+1)); return; fi
+  if ! frontend "test/$src" > /tmp/got.wlp4ti || [[ ! -s /tmp/got.wlp4ti ]]; then
+    echo "SKIP (frontend)"; SKIP=$((SKIP+1)); return
   fi
-  if ! ./wlp4gen <"$TEST_DIR/got.wlp4ti" | "$LINKASM" >"$TEST_DIR/our.com" 2>/dev/null; then
-    echo "  FAIL $name (wlp4gen/linkasm)"
-    return 1
+  if ! "$WLP4GEN" </tmp/got.wlp4ti 2>/dev/null | "$LINKASM" >/tmp/our.com 2>/dev/null; then
+    echo "FAIL (gen/linkasm)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return
   fi
-  [[ -s "$TEST_DIR/our.com" ]] || { echo "  FAIL $name (empty .com)"; return 1; }
-  local emu_cmd=("$ARM64EMU")
-  [[ -n "$emu_mode" ]] && emu_cmd+=("$emu_mode")
-  emu_cmd+=("$TEST_DIR/our.com" "${emu_args[@]}")
-  "${emu_cmd[@]}" 2>&1 | strip_emulator >"$TEST_DIR/our.out" || true
-  if ! "$WLP4C" <"$TEST_DIR/$src" >"$TEST_DIR/ref.bin" 2>/dev/null; then
-    echo "  SKIP $name (wlp4c)"
-    return 2
-  fi
-  local ref_cmd=("$ARM64EMU")
-  [[ -n "$emu_mode" ]] && ref_cmd+=("$emu_mode")
-  ref_cmd+=("$TEST_DIR/ref.bin" "${emu_args[@]}")
-  "${ref_cmd[@]}" 2>&1 | strip_emulator >"$TEST_DIR/ref.out" || true
-  if compare_x0 "$TEST_DIR/our.out" "$TEST_DIR/ref.out"; then
-    echo "  PASS $name (x0)"
-    return 0
-  fi
-  echo "  FAIL $name (x0)"
-  echo "    ref: $(grep '^x0:' "$TEST_DIR/ref.out" | head -1)"
-  echo "    our: $(grep '^x0:' "$TEST_DIR/our.out" | head -1)"
-  return 1
-}
 
-run_heap_link() {
-  local name="$1" src="$2"
-  shift 2
-  local emu_args=("$@")
-  echo "  --- $name (heap)"
-  [[ -n "$LINKER_STRIP" ]] || { echo "  SKIP $name (no linker-striparmcom)"; return 2; }
-  [[ -f "$ALLOC_COM" ]] || { echo "  SKIP $name (no alloc.com)"; return 2; }
-  if ! wlp4ti_pipeline "$TEST_DIR/$src" >"$TEST_DIR/got.wlp4ti" 2>/dev/null; then
-    echo "  SKIP $name (pipeline)"
-    return 2
-  fi
-  ./wlp4gen <"$TEST_DIR/got.wlp4ti" | "$LINKASM" >"$TEST_DIR/our.com"
-  local link=("$LINKER_STRIP" "$TEST_DIR/our.com")
-  if grep -qi 'println' "$TEST_DIR/$src"; then
-    [[ -f "$PRINT_COM" ]] || { echo "  SKIP $name (needs print.com for println)"; return 2; }
-    link+=("$PRINT_COM")
+  local link=("$LINKER_STRIP" /tmp/our.com)
+  if grep -qE 'println|putchar' "test/$src"; then
+    [[ -f "$PRINT_COM" ]] && link+=("$PRINT_COM")
   fi
   link+=("$ALLOC_COM")
-  "${link[@]}" >"$TEST_DIR/linked.com"
-  "$ARM64EMU" "$TEST_DIR/linked.com" "${emu_args[@]}" 2>&1 | strip_emulator >"$TEST_DIR/our.out" || true
-  if ! "$WLP4C" -c <"$TEST_DIR/$src" >"$TEST_DIR/ref_heap.com" 2>/dev/null; then
-    echo "  SKIP $name (wlp4c)"
-    return 2
+  "${link[@]}" > /tmp/linked.com 2>/dev/null || { echo "FAIL (link)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
+
+  "$ARM64EMU" /tmp/linked.com "${args[@]}" 2>&1 | strip_emu > /tmp/our.out
+
+  if ! "$WLP4C" -c <"test/$src" >/tmp/ref.bin 2>/dev/null; then
+    echo "SKIP (wlp4c -c)"; SKIP=$((SKIP+1)); return
   fi
-  local rlink=("$LINKER_STRIP" "$TEST_DIR/ref_heap.com")
-  if grep -qi 'println' "$TEST_DIR/$src" && [[ -f "$PRINT_COM" ]]; then
-    rlink+=("$PRINT_COM")
+  local rlink=("$LINKER_STRIP" /tmp/ref.bin)
+  if grep -qE 'println|putchar' "test/$src"; then
+    [[ -f "$PRINT_COM" ]] && rlink+=("$PRINT_COM")
   fi
   rlink+=("$ALLOC_COM")
-  if ! "${rlink[@]}" >"$TEST_DIR/ref_linked.com" 2>/dev/null; then
-    echo "  SKIP $name (cannot link ref)"
-    return 2
+  if ! "${rlink[@]}" > /tmp/ref_linked.com 2>/dev/null; then
+    echo "SKIP (ref link)"; SKIP=$((SKIP+1)); return
   fi
-  "$ARM64EMU" "$TEST_DIR/ref_linked.com" "${emu_args[@]}" 2>&1 | strip_emulator >"$TEST_DIR/ref.out" || true
-  if compare_x0 "$TEST_DIR/our.out" "$TEST_DIR/ref.out"; then
-    echo "  PASS $name (x0)"
-    return 0
+  "$ARM64EMU" /tmp/ref_linked.com "${args[@]}" 2>&1 | strip_emu > /tmp/ref.out
+
+  local our_x0 ref_x0
+  our_x0=$(x0 /tmp/our.out); ref_x0=$(x0 /tmp/ref.out)
+  if [[ "$our_x0" == "$ref_x0" ]]; then
+    echo "PASS  $our_x0"; PASS=$((PASS+1))
+  else
+    echo "FAIL  ref=$ref_x0 our=$our_x0"; FAIL=$((FAIL+1)); FAILS+=("$name")
   fi
-  echo "  FAIL $name (x0)"
-  return 1
 }
 
-PASS=0
-FAIL=0
-SKIP=0
-bump() {
-  case "$1" in
-    0) PASS=$((PASS + 1)) ;;
-    1) FAIL=$((FAIL + 1)) ;;
-    2) SKIP=$((SKIP + 1)) ;;
-  esac
-}
+echo "=== Corpus (x0 compare vs wlp4c) ==="
+for row in "${TESTS[@]}"; do
+  IFS='|' read -r name src mode args <<< "$row"
+  run_test "$name" "$src" "$mode" "$args"
+done
 
-echo "Building wlp4gen..."
-g++ -std=c++17 -O2 -Wall -Wextra -o wlp4gen "$WLP4GEN_CC"
+echo
+echo "=== Heap (linker-striparmcom + alloc.com) ==="
+for row in "${HEAP_TESTS[@]}"; do
+  IFS='|' read -r name src args <<< "$row"
+  run_heap "$name" "$src" "$args"
+done
 
-echo ""
-echo "=== Procedures ==="
-run_compare_ref proc procedures/proc.wlp4 "" 0 0; bump $?
-run_compare_ref no_param procedures/no_param_proc.wlp4 "" 0 0; bump $?
-run_compare_ref recursive procedures/recursive.wlp4 "" 5 0; bump $?
-run_compare_ref two_arg procedures/two_arg_proc.wlp4 "" 3 4; bump $?
-
-echo ""
-echo "=== Pointers ==="
-run_compare_ref wain_ptr pointers/wain_ptr.wlp4 "-a" 241 241 241; bump $?
-run_compare_ref addr_of pointers/addr_of.wlp4 "" 0 0; bump $?
-run_compare_ref deref_write pointers/deref_write.wlp4 "" 7 0; bump $?
-
-echo ""
-echo "=== Pointer arithmetic ==="
-run_compare_ref ptr_ptr_sub arithmetic/ptr_ptr_sub.wlp4 "-a" 0 1 2 3 4; bump $?
-run_compare_ref ptr_arith_sub arithmetic/ptr_arith_sub.wlp4 "-a" 0 1 2 3 4; bump $?
-
-echo ""
-echo "=== Pointer comparisons ==="
-run_compare_ref while_ptr comparisons/while_ptr.wlp4 "-a" 0 1 2 3 4; bump $?
-run_compare_ref if_cmp comparisons/if_ptr_cmp.wlp4 "-a" 0 1 2 3 4; bump $?
-run_compare_ref while_scan comparisons/while_scan.wlp4 "-a" 1 2 3 4 5; bump $?
-
-echo ""
-echo "=== Heap ==="
-run_heap_link alloc_basic heap/alloc_basic.wlp4 10 20; bump $?
-
-echo ""
+echo
 echo "=== Summary ==="
 echo "Passed: $PASS  Failed: $FAIL  Skipped: $SKIP"
-if [[ "$FAIL" -gt 0 ]]; then
+if [[ $FAIL -gt 0 ]]; then
+  echo "Failed tests: ${FAILS[*]}"
   exit 1
 fi
 exit 0

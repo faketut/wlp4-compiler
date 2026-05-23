@@ -1,0 +1,6 @@
+long add6(long a, long b, long c, long d, long e, long f) {
+  return a + b + c + d + e + f;
+}
+long wain(long a, long b) {
+  return add6(a, b, 1, 2, 3, 4);
+}

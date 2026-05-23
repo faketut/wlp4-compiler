@@ -1,0 +1,6 @@
+long add4(long a, long b, long c, long d) {
+  return a + b + c + d;
+}
+long wain(long a, long b) {
+  return add4(a, b, a, b);
+}
