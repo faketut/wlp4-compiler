@@ -2,3 +2,4 @@ bin_linux/
 *.o
 /tmp/
 build/
+test/_gen/

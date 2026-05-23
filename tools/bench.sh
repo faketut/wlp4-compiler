@@ -24,6 +24,12 @@ if [[ ! -x "$BIN_DIR/wlp4scan" ]]; then
 fi
 chmod +x bin_ref/* lib/*.com 2>/dev/null || true
 
+# Optional: generate a synthetic corpus into test/_gen if Python is available.
+# Adds ~40 templated programs to the benchmark; deterministic via fixed seed.
+if command -v python3 >/dev/null 2>&1 && [[ -f tools/gen_random_wlp4.py ]]; then
+  python3 tools/gen_random_wlp4.py --out test/_gen --count 40 --seed 42 >/dev/null 2>&1 || true
+fi
+
 LINKASM="bin_ref/linkasm"
 WLP4C="bin_ref/wlp4c"
 TMP=$(mktemp -d)

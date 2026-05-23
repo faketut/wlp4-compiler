@@ -12,11 +12,14 @@ Regenerate the CSV with `bash tools/bench.sh > docs/benchmark.csv` (on macOS, tr
 
 | Metric                     | Ours (bytes) | Ref (bytes) | Delta      |
 | -------------------------- | -----------: | ----------: | ---------- |
-| Total `.com` size, 25 prog |        7,212 |      36,668 | **−80.33%** |
+| Hand-written corpus (25)   |        7,212 |      36,668 | **−80.33%** |
+| With generated corpus (65) |       19,588 |      95,976 | **−79.59%** |
 | Smallest delta             |          548 |       1,572 | −65.14% (alloc_basic) |
 | Largest delta              |          140 |       1,240 | −88.71% (wain_ptr)    |
 
 Every test program is smaller; the worst case is the heap-using `alloc_loop` at −63%, where the linker-pulled `alloc.com` accounts for most of our remaining bytes.
+
+The synthetic corpus is produced by [tools/gen_random_wlp4.py](../tools/gen_random_wlp4.py) (8 parametric templates: arithmetic chains, local sums, if-ladders, while-sums, multi-arg procs, nested calls, pointer walks, recursive fib) seeded with `--seed 42` for reproducibility.
 
 ## Why we win
 
