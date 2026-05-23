@@ -1,84 +1,96 @@
 # wlp4-compiler
 
-A **WLP4** compiler implemented as a classic multi-pass pipeline in **C++17**: lexical analysis, parsing, semantic analysis, and ARM64 code generation. WLP4 is a small teaching language (C++-like subset with `long` / `long*`, procedures, and `wain` as entry point). This repository ships the compiler sources, specification excerpts, and a regression harness.
+A **WLP4** compiler implemented as a classic multi-pass pipeline in **C++17**: lexical analysis, parsing, semantic analysis, and ARM64 code generation. WLP4 is a small teaching language (C++-like subset with `long` / `long*`, procedures, and `wain` as entry point).
 
-## Architecture
+> **Headline result:** on a 65-program benchmark, our `.com` output is **−79.6%** smaller than the reference course compiler `wlp4c` — see [docs/benchmark.md](docs/benchmark.md) and the [optimization journey writeup](docs/blog-optimization-journey.md).
 
-| Stage       | Binary      | Role |
-|------------|-------------|------|
-| Scan       | `wlp4scan`  | Source → token stream |
-| Parse      | `wlp4parse` | Tokens → `.wlp4i` preorder tree |
-| Type check | `wlp4type`  | `.wlp4i` → `.wlp4ti` (annotated tree) |
-| Codegen    | `wlp4gen`   | `.wlp4ti` → ARM64 assembly |
+## Pipeline
 
-Typical shell pipeline:
+```mermaid
+flowchart LR
+    SRC[/"program.wlp4"/] --> SCAN[wlp4scan]
+    SCAN -->|tokens| PARSE[wlp4parse]
+    PARSE -->|.wlp4i tree| TYPE[wlp4type]
+    TYPE -->|.wlp4ti annotated| GEN[wlp4gen]
+    GEN -->|ARM64 .asm| LINK[linkasm]
+    LINK --> COM[/"program.com"/]
+    COM --> EMU[arm64emu]
 
-```bash
-wlp4scan < program.wlp4 | wlp4parse | wlp4type | wlp4gen > program.asm
+    classDef ours fill:#d4f4dd,stroke:#2a7d3c,color:#000;
+    classDef ref  fill:#f4e6d4,stroke:#7d5a2a,color:#000;
+    class SCAN,PARSE,TYPE,GEN ours;
+    class LINK,EMU ref;
 ```
 
-Assemble and link the emitted `.asm` with your environment’s ARM64 toolchain (e.g. `linkasm`), then run under an ARM64 emulator as required by your setup.
+Green = code in this repo (`src/`). Tan = reference toolchain from `bin_ref/` (course-provided binaries; out of scope to reimplement).
 
-## Build
+| Stage | Binary | Source | Role |
+|---|---|---|---|
+| Scan | `wlp4scan` | [src/wlp4scan.cc](src/wlp4scan.cc) | Source → token stream |
+| Parse | `wlp4parse` | [src/wlp4parse.cc](src/wlp4parse.cc) | LR parse → `.wlp4i` preorder tree |
+| Type check | `wlp4type` | [src/wlp4type.cc](src/wlp4type.cc) | `.wlp4i` → `.wlp4ti` (annotated) |
+| Codegen | `wlp4gen` | [src/wlp4gen.cc](src/wlp4gen.cc) | `.wlp4ti` → ARM64 assembly |
 
-Requires **g++** with **C++17** (or Clang).
-
-Two options — both produce the same four tools in `bin/`.
-
-```bash
-./build-toolchain.sh                # plain g++ invocations, no extra deps
-
-# or, equivalent via CMake (>= 3.16):
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build              # runs scripts/run-tests.sh
-```
-
-To prefer the locally-built binaries in your current shell:
+## Quick start
 
 ```bash
-source ./use-local-tools.sh
+# Build (either path produces bin/wlp4{scan,parse,type,gen}):
+./build-toolchain.sh
+# or:
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+
+# Compile a program end-to-end (asm or .com):
+bin/wlp4 -S -o prog.asm test/procedures/proc.wlp4
+bin/wlp4 -c -o prog.com test/procedures/proc.wlp4   # uses bin_ref/linkasm
+
+# Run the regression suite (25 programs, byte-equal vs reference):
+bash scripts/run-tests.sh
+
+# Run the benchmark vs wlp4c (65 programs, emits CSV):
+bash tools/bench.sh > docs/benchmark.csv
 ```
 
-## Driver
+On macOS, `bin/wlp4 -c`, `scripts/run-tests.sh`, and `tools/bench.sh` transparently route `bin_ref/*` (Linux x86-64 ELFs) through `colima ssh` when colima is installed.
 
-`bin/wlp4` is a one-shot wrapper around the pipeline:
+## Optimization workflow
 
-```bash
-bin/wlp4 -S -o prog.asm prog.wlp4   # stop at assembly
-bin/wlp4 -c -o prog.com prog.wlp4   # assemble through linkasm to .com
+```mermaid
+flowchart TD
+    A[Edit src/] --> B[bash scripts/run-tests.sh]
+    B -->|25/25 pass| C[bash tools/bench.sh]
+    B -.->|fail| A
+    C --> D{Delta vs baseline?}
+    D -->|better/neutral| E[git commit + push]
+    D -->|worse| A
+    E --> F[GitHub Actions]
+    F --> G[CMake smoke + regression + benchmark artifact]
 ```
 
-On macOS, `-c` transparently routes `linkasm` (a Linux x86-64 ELF in `bin_ref/`) through `colima ssh` when colima is available.
+CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) runs the regression suite + a CMake smoke build + `tools/bench.sh`, attaches `benchmark.csv` as a downloadable artifact and posts the totals to the run's step summary.
 
 ## Documentation
 
 | Path | Contents |
 |------|----------|
-| `docs/wlp4.txt` | Language definition (lexical, grammar, semantics, behaviour) |
-| `docs/wlp4i.txt`, `docs/wlp4ti.txt` | Intermediate text formats |
-| `docs/bin.txt` | Tool invocations, external `wlp4c` / emulator notes |
-| `docs/cfg.txt`, `docs/armcom.txt`, `docs/arm64_ref_sheet.md` | Parsing / object / ISA reference as applicable |
-
-## Tests
-
-```bash
-bash scripts/run-tests.sh
-```
-
-The script exercises the pipeline against programs under `test/`. The corpus is organized as **`*.wlp4`** / **`*.wlp4ti`** in category subdirectories (`procedures/`, `pointers/`, …) plus **`test/expected/`** (reference captures for optional tooling; the harness only runs WLP4 cases). It expects **built** tools in `bin/` plus **copies** of the host toolchain there—at minimum `linkasm`, `arm64emu`, `wlp4c`, and `linker-striparmcom`—so names resolve from `bin/` only. Optional: `alloc.com` / `print.com` for heap (`ALLOC_COM`, `PRINT_COM`). See `scripts/run-tests.sh` for environment variables.
+| [docs/wlp4.txt](docs/wlp4.txt) | Language definition (lexical, grammar, semantics) |
+| [docs/wlp4i.txt](docs/wlp4i.txt), [docs/wlp4ti.txt](docs/wlp4ti.txt) | Intermediate text formats |
+| [docs/bin.txt](docs/bin.txt) | Tool invocations, external `wlp4c` / emulator notes |
+| [docs/armcom.txt](docs/armcom.txt), [docs/arm64_ref_sheet.md](docs/arm64_ref_sheet.md) | Object format and ARM64 ISA reference |
+| [docs/benchmark.md](docs/benchmark.md), [docs/benchmark.csv](docs/benchmark.csv) | Size benchmark vs `wlp4c` |
+| [docs/blog-optimization-journey.md](docs/blog-optimization-journey.md) | Long-form writeup: why we ended up 5× smaller than the reference |
 
 ## Repository layout
 
 ```
 src/           # wlp4scan.cc, wlp4parse.cc, wlp4type.cc, wlp4gen.cc
-bin/           # build output (gitignored if configured)
-docs/          # language and tool documentation
+bin/           # build output + wlp4 driver script
+bin_ref/       # vendored reference toolchain (linkasm, arm64emu, wlp4c, …)
+docs/          # language reference, benchmark, blog
 scripts/       # run-tests.sh, count_instructions.py
-test/          # *.wlp4 / *.wlp4ti by category; expected/ for goldens
+test/          # hand-written *.wlp4 by category (procedures/, pointers/, …)
+tools/         # bench.sh, gen_random_wlp4.py
 ```
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep changes focused; match existing style in `src/` and run `scripts/run-tests.sh` when you touch the compiler.
-
+Issues and pull requests are welcome. Please keep changes focused; match existing style in `src/` and run `scripts/run-tests.sh` (and ideally `tools/bench.sh`) when you touch the compiler.

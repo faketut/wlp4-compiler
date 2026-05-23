@@ -58,7 +58,7 @@ WLP4GEN="$BIN/wlp4gen"
 LINKASM=bin_ref/linkasm
 ARM64EMU=bin_ref/arm64emu
 WLP4C=bin_ref/wlp4c
-# linker-striparmcom is Linux ELF and lives in bin/ (CS241-provided)
+# linker-striparmcom is Linux ELF and lives in bin/ 
 LINKER_STRIP=bin/linker-striparmcom
 ALLOC_COM=lib/alloc.com
 PRINT_COM=lib/print.com

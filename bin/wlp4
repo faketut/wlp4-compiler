@@ -65,7 +65,7 @@ fi
 if [[ "$mode" == "asm" ]]; then
   feed | "$SCAN" | "$PARSE" | "$TYPE" | "$GEN" > "$out"
 else
-  # linkasm is a Linux x86-64 ELF from the CS241 toolchain; on macOS we
+  # linkasm is a Linux x86-64 ELF from the toolchain; on macOS we
   # transparently route it through `colima ssh` if available.
   asm_tmp=$(mktemp)
   trap 'rm -f "$asm_tmp"' EXIT
