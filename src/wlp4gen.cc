@@ -1138,9 +1138,80 @@ void buildSymbolTable(CodeGen& cg, const Node* p, bool w) {
   }
 }
 
+// --- Size optimizations ---
+// Returns true iff the subtree contains no externally-observable / call-site
+// effect (no user-proc call, no I/O, no heap op). Used to gate frame elision.
+bool isPureBody(const Node* root) {
+  vector<const Node*> st = {root};
+  while (!st.empty()) {
+    const Node* n = st.back();
+    st.pop_back();
+    if (!n) continue;
+    if (n->kind == "factor" && !n->rhs.empty()) {
+      const string& h = n->rhs[0];
+      if (h == "GETCHAR" || h == "NEW") return false;
+      if (h == "ID" && n->rhs.size() >= 2 && n->rhs[1] == "LPAREN") return false;
+    }
+    if (n->kind == "statement" && !n->rhs.empty()) {
+      const string& h = n->rhs[0];
+      if (h == "PRINTLN" || h == "PUTCHAR" || h == "DELETE") return false;
+    }
+    for (size_t i = 0; i < n->numChildren(); ++i) st.push_back(n->child(i));
+  }
+  return true;
+}
+
+// Trivial leaf procedure: no params, no locals, empty statements, pure body.
+// The whole frame setup / teardown is dead weight — we can emit just
+// "<eval return>; br x30" and drop the prologue + epilogue entirely.
+// (wain is excluded — caller is the loader, frame layout assumptions differ.)
+bool isTrivialLeafProc(const Node* p) {
+  if (p->child(3)->numChildren() > 0) return false;  // has params
+  if (!isEmptySt(p->child(6))) return false;          // has locals
+  if (!isEmptySt(p->child(7))) return false;          // has body stmts
+  return isPureBody(p);
+}
+
+// True iff `retExpr` is exactly  expr -> term -> factor -> ID LPAREN [args] RPAREN
+// with arg count <= kArgRegCount (so all args fit in x0..x7, no stack passing).
+// In that shape the call can be turned into a tail jump: evaluate args, run
+// epilogue (restoring caller's x30), then  ldr x8,=Pf ; br x8.  Saves one
+// instruction (the standalone "br x30") per eligible return site, and keeps
+// any further reduction in the literal pool dedup (Pf symbol unique anyway).
+bool detectTailCall(const Node* retExpr, string& outName,
+                    vector<const Node*>& outArgs) {
+  if (!retExpr || retExpr->kind != "expr" || retExpr->rhs.size() != 1) return false;
+  const Node* t = retExpr->child(0);
+  if (t->kind != "term" || t->rhs.size() != 1) return false;
+  const Node* f = t->child(0);
+  if (!f || f->kind != "factor" || f->rhs.size() < 3) return false;
+  if (f->rhs[0] != "ID" || f->rhs[1] != "LPAREN") return false;
+  outName = f->child(0)->lexeme;
+  outArgs.clear();
+  if (f->rhs.size() == 4) {
+    const Node* cur = f->child(2);
+    for (;;) {
+      outArgs.push_back(cur->child(0));
+      if (cur->numChildren() == 3) cur = cur->child(2);
+      else break;
+    }
+  }
+  return outArgs.size() <= static_cast<size_t>(kArgRegCount);
+}
+
 // Emits one procedure body (literal pool, prologue, statements, epilogue) to stdout.
 void emitProcedure(CodeGen& cg, const Node* p, bool w, bool heapImports) {
   cg.beginLiteralPool();
+
+  // Trivial-leaf fast path: emit only the return-expr eval and br x30.
+  if (!w && isTrivialLeafProc(p)) {
+    cg.genExpr(p->child(9));
+    cg.emit("  br x30");
+    cg.endLiteralPool();
+    cout << cg.flushBuffer();
+    return;
+  }
+
   const Node *dcls = p->child(w ? 8 : 6);
   const Node *stmts = p->child(w ? 9 : 7);
   const Node *ret = p->child(w ? 11 : 9);
@@ -1174,8 +1245,24 @@ void emitProcedure(CodeGen& cg, const Node* p, bool w, bool heapImports) {
   }
   cg.genDcls(dcls);
   cg.genStatements(stmts);
-  cg.genExpr(ret);
-  cg.emitEpilogue();
+
+  // Tail-call optimization: "return f(args);" -> evaluate args, run frame
+  // teardown, then  ldr x8,=Pf ; br x8.  x30 has been restored to *our*
+  // caller, so Pf returns directly to our caller (skipping a redundant
+  // "blr Pf; br x30" hop).
+  string tailName;
+  vector<const Node*> tailArgs;
+  if (detectTailCall(ret, tailName, tailArgs)) {
+    for (size_t i = 0; i < tailArgs.size(); ++i) {
+      cg.genExpr(tailArgs[i], static_cast<int>(i), static_cast<int>(i) + 1);
+    }
+    cg.emitEpilogueWithoutReturn();
+    cg.emitLoadSymbolAddr(8, mangleUserProc(tailName));
+    cg.emit("  br x8");
+  } else {
+    cg.genExpr(ret);
+    cg.emitEpilogue();
+  }
   cg.endLiteralPool();
   cout << cg.flushBuffer();
 }
