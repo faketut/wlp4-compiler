@@ -1,21 +1,45 @@
+// WLP4 type-checker.
+// Reads a .wlp4i preorder parse tree from stdin, performs semantic analysis,
+// and writes an annotated .wlp4ti tree to stdout (expression nonterminals
+// carry a ": long" or ": long*" suffix).
+
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
-using namespace std;
+using std::cerr;
+using std::cin;
+using std::cout;
+using std::getline;
+using std::istringstream;
+using std::make_unique;
+using std::map;
+using std::pair;
+using std::set;
+using std::string;
+using std::unique_ptr;
+using std::vector;
 
-// --- Grammar (WLP4 CFG) ---
-static const set<string> NONTERMINALS = {
+namespace {
+
+// Centralized type-name constants — issue #5.
+const string kTypeLong = "long";
+const string kTypeLongPtr = "long*";
+
+const set<string> NONTERMINALS = {
     "start", "procedures", "procedure", "main", "params", "paramlist",
     "type", "dcl", "dcls", "statements", "statement", "test",
-    "expr", "term", "factor", "arglist", "lvalue"
-};
+    "expr", "term", "factor", "arglist", "lvalue"};
 
-static vector<string> split(const string& s) {
+using SymTab = map<string, string>;
+using ProcTab = map<string, pair<string, vector<string>>>;
+
+vector<string> split(const string& s) {
   istringstream iss(s);
   vector<string> out;
   for (string t; iss >> t;) out.push_back(t);
@@ -25,11 +49,11 @@ static vector<string> split(const string& s) {
 // --- Tree node ---
 struct Node {
   bool isTerminal;
-  string kind;   // terminal: token kind; rule: lhs
-  string lexeme; // terminal: lexeme
+  string kind;    // terminal: token kind; rule: lhs
+  string lexeme;  // terminal: lexeme
   vector<string> rhs;
   vector<unique_ptr<Node>> children;
-  string type;   // for expression nodes: "long" or "long*"
+  string type;    // for expression nodes: kTypeLong or kTypeLongPtr
 
   static unique_ptr<Node> makeTerminal(string k, string l) {
     auto n = make_unique<Node>();
@@ -82,90 +106,201 @@ struct Parser {
           if (!children.back()) return nullptr;
         }
         return Node::makeRule(lhs, std::move(rhs), std::move(children));
-      } else {
-        string lex = toks.size() >= 2 ? toks[1] : "";
-        return Node::makeTerminal(toks[0], lex);
       }
+      string lex = toks.size() >= 2 ? toks[1] : "";
+      return Node::makeTerminal(toks[0], lex);
     }
     return nullptr;
   }
 };
 
-// --- Semantic analysis ---
-static void reportError() {
-  cerr << "ERROR" << endl;
+// --- Semantic analysis helpers ---
+void reportError(const string& detail) {
+  // Issue #17 — keep the canonical "ERROR" token for downstream test harnesses
+  // while adding stage + context after it.
+  cerr << "ERROR type: " << detail << "\n";
 }
 
-// Get type from dcl subtree: type LONG [STAR] -> "long" or "long*"
-static string typeFromDcl(const Node* dcl) {
+string typeFromDcl(const Node* dcl) {
   const Node* typeNode = dcl->child(0);
-  if (typeNode->rhs.size() == 1) return "long";
-  return "long*";
+  return (typeNode->rhs.size() == 1) ? kTypeLong : kTypeLongPtr;
 }
 
-// Get ID lexeme from dcl
-static string idFromDcl(const Node* dcl) {
+string idFromDcl(const Node* dcl) {
   return dcl->child(1)->lexeme;
 }
 
-// Check if node is expression nonterminal
-static bool isExprNonterminal(const string& lhs) {
+bool isExprNonterminal(const string& lhs) {
   return lhs == "expr" || lhs == "term" || lhs == "factor" || lhs == "lvalue";
 }
 
-// Recursive type-check expression (returns type or "" on error). Sets node->type.
-static string typecheckExpr(Node* n, const map<string, string>& symTab,
-                            const map<string, pair<string, vector<string>>>& procTab,
-                            bool* err);
+// Forward decls — issue #9: replace bool* out-param with bool&.
+string typecheckExpr(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err);
+string typecheckLvalue(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err);
 
-// Type-check lvalue (for & and assignment); returns type or ""
-static string typecheckLvalue(Node* n, const map<string, string>& symTab,
-                               const map<string, pair<string, vector<string>>>& procTab,
-                               bool* err) {
-  if (!n || n->isTerminal) return "";
-  if (n->kind == "lvalue") {
-    const vector<string>& r = n->rhs;
-    if (r.size() == 1 && r[0] == "ID") {
+// --- typecheckExpr extracted helpers (issue #8) ---
+
+string typecheckExprAddSub(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
+  const string& op = n->rhs[1];
+  string l = typecheckExpr(n->child(0), symTab, procTab, err);
+  string r = typecheckExpr(n->child(2), symTab, procTab, err);
+  if (err) return "";
+  if (op == "PLUS") {
+    if (l == kTypeLong && r == kTypeLong) { n->type = kTypeLong; return kTypeLong; }
+    if (l == kTypeLongPtr && r == kTypeLong) { n->type = kTypeLongPtr; return kTypeLongPtr; }
+    if (l == kTypeLong && r == kTypeLongPtr) { n->type = kTypeLongPtr; return kTypeLongPtr; }
+  } else {  // MINUS
+    if (l == kTypeLong && r == kTypeLong) { n->type = kTypeLong; return kTypeLong; }
+    if (l == kTypeLongPtr && r == kTypeLong) { n->type = kTypeLongPtr; return kTypeLongPtr; }
+    if (l == kTypeLongPtr && r == kTypeLongPtr) { n->type = kTypeLong; return kTypeLong; }
+  }
+  err = true;
+  return "";
+}
+
+string typecheckTermBinop(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
+  string l = typecheckExpr(n->child(0), symTab, procTab, err);
+  string r = typecheckExpr(n->child(2), symTab, procTab, err);
+  if (err || l != kTypeLong || r != kTypeLong) { err = true; return ""; }
+  n->type = kTypeLong;
+  return kTypeLong;
+}
+
+string typecheckFactorCall(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
+  const auto& r = n->rhs;
+  string id = n->child(0)->lexeme;
+  auto pit = procTab.find(id);
+  if (pit == procTab.end()) {
+    if (symTab.count(id)) { err = true; return ""; }  // variable called as fn
+    err = true;
+    return "";
+  }
+  vector<string> argTypes;
+  if (r.size() == 4) {  // id(arglist)
+    const Node* al = n->child(2);
+    for (;;) {
+      argTypes.push_back(typecheckExpr(const_cast<Node*>(al->child(0)), symTab, procTab, err));
+      if (err) return "";
+      if (al->rhs.size() == 1) break;
+      al = al->child(2);
+    }
+  }
+  if (argTypes != pit->second.second) { err = true; return ""; }
+  n->type = pit->second.first;
+  return pit->second.first;
+}
+
+string typecheckFactor(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
+  const auto& r = n->rhs;
+  if (r.size() == 1 && r[0] == "ID") {
+    string id = n->child(0)->lexeme;
+    auto sit = symTab.find(id);
+    if (sit != symTab.end()) {
+      n->child(0)->type = sit->second;
+      n->type = sit->second;
+      return sit->second;
+    }
+    if (procTab.count(id)) { err = true; return ""; }  // procedure used as value
+    err = true;
+    return "";
+  }
+  if (r.size() == 1 && r[0] == "NUM") {
+    n->child(0)->type = kTypeLong;
+    n->type = kTypeLong;
+    return kTypeLong;
+  }
+  if (r.size() == 1 && r[0] == "NULL") {
+    n->child(0)->type = kTypeLongPtr;
+    n->type = kTypeLongPtr;
+    return kTypeLongPtr;
+  }
+  if (r.size() == 3 && r[0] == "LPAREN" && r[1] == "expr" && r[2] == "RPAREN") {
+    string t = typecheckExpr(n->child(1), symTab, procTab, err);
+    n->type = t;
+    return t;
+  }
+  if (r.size() == 2 && r[0] == "AMP") {
+    string t = typecheckLvalue(n->child(1), symTab, procTab, err);
+    if (err || t != kTypeLong) { err = true; return ""; }
+    n->type = kTypeLongPtr;
+    return kTypeLongPtr;
+  }
+  if (r.size() == 2 && r[0] == "STAR") {
+    string t = typecheckExpr(n->child(1), symTab, procTab, err);
+    if (err || t != kTypeLongPtr) { err = true; return ""; }
+    n->type = kTypeLong;
+    return kTypeLong;
+  }
+  if (r.size() == 5 && r[0] == "NEW") {
+    string t = typecheckExpr(n->child(3), symTab, procTab, err);
+    if (err || t != kTypeLong) { err = true; return ""; }
+    n->type = kTypeLongPtr;
+    return kTypeLongPtr;
+  }
+  if (r.size() >= 3 && r[0] == "ID" && r[1] == "LPAREN") {
+    if (r.size() == 3) {  // id()
       string id = n->child(0)->lexeme;
-      auto it = symTab.find(id);
-      if (it == symTab.end()) { *err = true; return ""; }
-      string t = it->second;
-      n->child(0)->type = t;
-      n->type = t;
-      return t;
+      auto pit = procTab.find(id);
+      if (pit == procTab.end()) {
+        if (symTab.count(id)) { err = true; return ""; }
+        err = true;
+        return "";
+      }
+      if (!pit->second.second.empty()) { err = true; return ""; }
+      n->type = pit->second.first;
+      return pit->second.first;
     }
-    if (r.size() == 2 && r[0] == "STAR" && r[1] == "factor") {
-      string t = typecheckExpr(n->child(1), symTab, procTab, err);
-      if (*err || t != "long*") { *err = true; return ""; }
-      n->type = "long";
-      return "long";
-    }
-    if (r.size() == 3 && r[0] == "LPAREN" && r[1] == "lvalue" && r[2] == "RPAREN") {
-      string t = typecheckLvalue(n->child(1), symTab, procTab, err);
-      n->type = t;
-      return t;
-    }
+    return typecheckFactorCall(n, symTab, procTab, err);
+  }
+  if (r.size() == 3 && r[0] == "GETCHAR") {
+    n->type = kTypeLong;
+    return kTypeLong;
   }
   return "";
 }
 
-static string typecheckExpr(Node* n, const map<string, string>& symTab,
-                            const map<string, pair<string, vector<string>>>& procTab,
-                            bool* err) {
+string typecheckLvalue(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
+  if (!n || n->isTerminal) return "";
+  if (n->kind != "lvalue") return "";
+  const auto& r = n->rhs;
+  if (r.size() == 1 && r[0] == "ID") {
+    string id = n->child(0)->lexeme;
+    auto it = symTab.find(id);
+    if (it == symTab.end()) { err = true; return ""; }
+    string t = it->second;
+    n->child(0)->type = t;
+    n->type = t;
+    return t;
+  }
+  if (r.size() == 2 && r[0] == "STAR" && r[1] == "factor") {
+    string t = typecheckExpr(n->child(1), symTab, procTab, err);
+    if (err || t != kTypeLongPtr) { err = true; return ""; }
+    n->type = kTypeLong;
+    return kTypeLong;
+  }
+  if (r.size() == 3 && r[0] == "LPAREN" && r[1] == "lvalue" && r[2] == "RPAREN") {
+    string t = typecheckLvalue(n->child(1), symTab, procTab, err);
+    n->type = t;
+    return t;
+  }
+  return "";
+}
+
+string typecheckExpr(Node* n, const SymTab& symTab, const ProcTab& procTab, bool& err) {
   if (!n) return "";
   if (n->isTerminal) {
-    if (n->kind == "NUM") { n->type = "long"; return "long"; }
-    if (n->kind == "NULL") { n->type = "long*"; return "long*"; }
+    if (n->kind == "NUM") { n->type = kTypeLong; return kTypeLong; }
+    if (n->kind == "NULL") { n->type = kTypeLongPtr; return kTypeLongPtr; }
     if (n->kind == "ID") {
       auto it = symTab.find(n->lexeme);
-      if (it == symTab.end()) { *err = true; return ""; }
+      if (it == symTab.end()) { err = true; return ""; }
       n->type = it->second;
       return it->second;
     }
     return "";
   }
   const string& lhs = n->kind;
-  const vector<string>& r = n->rhs;
+  const auto& r = n->rhs;
   if (lhs == "expr") {
     if (r.size() == 1 && r[0] == "term") {
       string t = typecheckExpr(n->child(0), symTab, procTab, err);
@@ -173,22 +308,7 @@ static string typecheckExpr(Node* n, const map<string, string>& symTab,
       return t;
     }
     if (r.size() == 3 && (r[1] == "PLUS" || r[1] == "MINUS")) {
-      string l = typecheckExpr(n->child(0), symTab, procTab, err);
-      string rht = typecheckExpr(n->child(2), symTab, procTab, err);
-      if (*err) return "";
-      if (r[1] == "PLUS") {
-        if (l == "long" && rht == "long") { n->type = "long"; return "long"; }
-        if (l == "long*" && rht == "long") { n->type = "long*"; return "long*"; }
-        if (l == "long" && rht == "long*") { n->type = "long*"; return "long*"; }
-        if (l == "long*" && rht == "long*") { *err = true; return ""; }
-      } else {
-        if (l == "long" && rht == "long") { n->type = "long"; return "long"; }
-        if (l == "long*" && rht == "long") { n->type = "long*"; return "long*"; }
-        if (l == "long*" && rht == "long*") { n->type = "long"; return "long"; }
-        if (l == "long" && rht == "long*") { *err = true; return ""; }
-      }
-      *err = true;
-      return "";
+      return typecheckExprAddSub(n, symTab, procTab, err);
     }
   }
   if (lhs == "term") {
@@ -198,96 +318,11 @@ static string typecheckExpr(Node* n, const map<string, string>& symTab,
       return t;
     }
     if (r.size() == 3 && (r[1] == "STAR" || r[1] == "SLASH" || r[1] == "PCT")) {
-      string l = typecheckExpr(n->child(0), symTab, procTab, err);
-      string rht = typecheckExpr(n->child(2), symTab, procTab, err);
-      if (*err || l != "long" || rht != "long") { *err = true; return ""; }
-      n->type = "long";
-      return "long";
+      return typecheckTermBinop(n, symTab, procTab, err);
     }
   }
   if (lhs == "factor") {
-    if (r.size() == 1 && r[0] == "ID") {
-      string id = n->child(0)->lexeme;
-      auto it = symTab.find(id);
-      if (it != symTab.end()) {
-        n->child(0)->type = it->second;
-        n->type = it->second;
-        return it->second;
-      }
-      auto pt = procTab.find(id);
-      if (pt != procTab.end()) { *err = true; return ""; } // procedure used as value
-      *err = true;
-      return "";
-    }
-    if (r.size() == 1 && r[0] == "NUM") {
-      n->child(0)->type = "long";
-      n->type = "long";
-      return "long";
-    }
-    if (r.size() == 1 && r[0] == "NULL") {
-      n->child(0)->type = "long*";
-      n->type = "long*";
-      return "long*";
-    }
-    if (r.size() == 3 && r[0] == "LPAREN" && r[1] == "expr" && r[2] == "RPAREN") {
-      string t = typecheckExpr(n->child(1), symTab, procTab, err);
-      n->type = t;
-      return t;
-    }
-    if (r.size() == 2 && r[0] == "AMP" && r[1] == "lvalue") {
-      string t = typecheckLvalue(n->child(1), symTab, procTab, err);
-      if (*err || t != "long") { *err = true; return ""; }
-      n->type = "long*";
-      return "long*";
-    }
-    if (r.size() == 2 && r[0] == "STAR" && r[1] == "factor") {
-      string t = typecheckExpr(n->child(1), symTab, procTab, err);
-      if (*err || t != "long*") { *err = true; return ""; }
-      n->type = "long";
-      return "long";
-    }
-    if (r.size() == 5 && r[0] == "NEW" && r[1] == "LONG" && r[2] == "LBRACK" && r[3] == "expr" && r[4] == "RBRACK") {
-      string t = typecheckExpr(n->child(3), symTab, procTab, err);
-      if (*err || t != "long") { *err = true; return ""; }
-      n->type = "long*";
-      return "long*";
-    }
-    if (r.size() == 3 && r[0] == "ID" && r[1] == "LPAREN" && r[2] == "RPAREN") {
-      string id = n->child(0)->lexeme;
-      auto it = procTab.find(id);
-      if (it == procTab.end()) {
-        if (symTab.count(id)) { *err = true; return ""; } // variable called
-        *err = true;
-        return "";
-      }
-      if (!it->second.second.empty()) { *err = true; return ""; }
-      n->type = it->second.first;
-      return it->second.first;
-    }
-    if (r.size() == 4 && r[0] == "ID" && r[1] == "LPAREN" && r[2] == "arglist" && r[3] == "RPAREN") {
-      string id = n->child(0)->lexeme;
-      auto it = procTab.find(id);
-      if (it == procTab.end()) {
-        if (symTab.count(id)) { *err = true; return ""; }
-        *err = true;
-        return "";
-      }
-      vector<string> argTypes;
-      const Node* al = n->child(2);
-      while (true) {
-        argTypes.push_back(typecheckExpr(const_cast<Node*>(al->child(0)), symTab, procTab, err));
-        if (*err) return "";
-        if (al->rhs.size() == 1) break;
-        al = al->child(2);
-      }
-      if (argTypes != it->second.second) { *err = true; return ""; }
-      n->type = it->second.first;
-      return it->second.first;
-    }
-    if (r.size() == 3 && r[0] == "GETCHAR" && r[1] == "LPAREN" && r[2] == "RPAREN") {
-      n->type = "long";
-      return "long";
-    }
+    return typecheckFactor(n, symTab, procTab, err);
   }
   if (lhs == "lvalue") {
     return typecheckLvalue(n, symTab, procTab, err);
@@ -296,37 +331,28 @@ static string typecheckExpr(Node* n, const map<string, string>& symTab,
 }
 
 // Typecheck a statements list (recursive for IF/WHILE bodies). Returns false on error.
-static bool typecheckStatements(Node* statements,
-    const map<string, string>& symTab,
-    const map<string, pair<string, vector<string>>>& procTable,
-    bool* err) {
+bool typecheckStatements(Node* statements, const SymTab& symTab, const ProcTab& procTable, bool& err) {
   while (statements && !statements->isTerminal && statements->kind == "statements" && statements->rhs.size() == 2) {
     Node* stmt = statements->child(1);
-    if (stmt->rhs[0] == "lvalue") {
+    const string& head = stmt->rhs[0];
+    if (head == "lvalue") {
       string lv = typecheckLvalue(stmt->child(0), symTab, procTable, err);
       string ex = typecheckExpr(stmt->child(2), symTab, procTable, err);
-      if (*err || lv != ex) return false;
-    } else if (stmt->rhs[0] == "IF") {
+      if (err || lv != ex) return false;
+    } else if (head == "IF" || head == "WHILE") {
       Node* testNode = stmt->child(2);
       string t1 = typecheckExpr(testNode->child(0), symTab, procTable, err);
-      if (*err) return false;
+      if (err) return false;
       string t2 = typecheckExpr(testNode->child(2), symTab, procTable, err);
-      if (*err || t1 != t2) return false;
+      if (err || t1 != t2) return false;
       if (!typecheckStatements(stmt->child(5), symTab, procTable, err)) return false;
-      if (!typecheckStatements(stmt->child(9), symTab, procTable, err)) return false;
-    } else if (stmt->rhs[0] == "WHILE") {
-      Node* testNode = stmt->child(2);
-      string t1 = typecheckExpr(testNode->child(0), symTab, procTable, err);
-      if (*err) return false;
-      string t2 = typecheckExpr(testNode->child(2), symTab, procTable, err);
-      if (*err || t1 != t2) return false;
-      if (!typecheckStatements(stmt->child(5), symTab, procTable, err)) return false;
-    } else if (stmt->rhs[0] == "PRINTLN" || stmt->rhs[0] == "PUTCHAR") {
+      if (head == "IF" && !typecheckStatements(stmt->child(9), symTab, procTable, err)) return false;
+    } else if (head == "PRINTLN" || head == "PUTCHAR") {
       string t = typecheckExpr(stmt->child(2), symTab, procTable, err);
-      if (*err || t != "long") return false;
-    } else if (stmt->rhs[0] == "DELETE") {
+      if (err || t != kTypeLong) return false;
+    } else if (head == "DELETE") {
       string t = typecheckExpr(stmt->child(3), symTab, procTable, err);
-      if (*err || t != "long*") return false;
+      if (err || t != kTypeLongPtr) return false;
     }
     statements = statements->child(0);
   }
@@ -334,48 +360,48 @@ static bool typecheckStatements(Node* statements,
 }
 
 // Process procedures: add to table in order (call-before-declaration check), then check each body
-static bool semanticAnalysis(Node* root) {
+bool semanticAnalysis(Node* root) {
   if (!root || root->isTerminal) return false;
   Node* procedures = nullptr;
   if (root->kind == "start") procedures = root->child(1);
   else if (root->kind == "procedures") procedures = root;
   else return false;
-  map<string, pair<string, vector<string>>> procTable;
+  ProcTab procTable;
   vector<Node*> procedureNodes;
-  for (Node* p = procedures; p && !p->isTerminal && p->kind == "procedures"; ) {
-    Node* proc = p->child(0);
-    procedureNodes.push_back(proc);
+  for (Node* p = procedures; p && !p->isTerminal && p->kind == "procedures";) {
+    procedureNodes.push_back(p->child(0));
     p = (p->rhs.size() == 2) ? p->child(1) : nullptr;
   }
   bool err = false;
   for (Node* proc : procedureNodes) {
     if (proc->kind == "main") {
-      if (procTable.count("wain")) { reportError(); return false; }
+      if (procTable.count("wain")) { reportError("duplicate wain"); return false; }
       string t1 = typeFromDcl(proc->child(3));
       string t2 = typeFromDcl(proc->child(5));
       proc->child(3)->child(1)->type = t1;
       proc->child(5)->child(1)->type = t2;
       if (idFromDcl(proc->child(3)) == idFromDcl(proc->child(5))) {
-        reportError(); return false;
+        reportError("wain parameters share a name");
+        return false;
       }
-      if (t2 != "long") { reportError(); return false; }
-      procTable["wain"] = {"long", {t1, t2}};
+      if (t2 != kTypeLong) { reportError("wain's second parameter must be long"); return false; }
+      procTable["wain"] = {kTypeLong, {t1, t2}};
     } else {
       string name = proc->child(1)->lexeme;
-      if (procTable.count(name)) { reportError(); return false; }
+      if (procTable.count(name)) { reportError("duplicate procedure '" + name + "'"); return false; }
       vector<string> paramTypes;
       Node* paramsNode = proc->child(3);
       if (paramsNode->rhs.size() == 1 && paramsNode->rhs[0] == "paramlist") {
         Node* pl = paramsNode->child(0);
-        while (true) {
+        for (;;) {
           paramTypes.push_back(typeFromDcl(pl->child(0)));
           if (pl->rhs.size() == 1) break;
           pl = pl->child(2);
         }
       }
-      procTable[name] = {"long", paramTypes};
+      procTable[name] = {kTypeLong, paramTypes};
     }
-    map<string, string> symTab;
+    SymTab symTab;
     if (proc->kind == "main") {
       symTab[idFromDcl(proc->child(3))] = typeFromDcl(proc->child(3));
       symTab[idFromDcl(proc->child(5))] = typeFromDcl(proc->child(5));
@@ -383,10 +409,10 @@ static bool semanticAnalysis(Node* root) {
       Node* paramsNode = proc->child(3);
       if (paramsNode->rhs.size() == 1 && paramsNode->rhs[0] == "paramlist") {
         Node* pl = paramsNode->child(0);
-        while (true) {
+        for (;;) {
           Node* dcl = pl->child(0);
           string id = idFromDcl(dcl);
-          if (symTab.count(id)) { reportError(); return false; }
+          if (symTab.count(id)) { reportError("duplicate parameter '" + id + "'"); return false; }
           string pt = typeFromDcl(dcl);
           symTab[id] = pt;
           dcl->child(1)->type = pt;
@@ -402,46 +428,48 @@ static bool semanticAnalysis(Node* root) {
     while (dcls && !dcls->isTerminal && dcls->kind == "dcls" && dcls->rhs.size() >= 5) {
       Node* dcl = dcls->child(1);
       string id = idFromDcl(dcl);
-      if (symTab.count(id)) { reportError(); return false; }
+      if (symTab.count(id)) { reportError("duplicate declaration '" + id + "'"); return false; }
       string declType = typeFromDcl(dcl);
       if (dcls->rhs[3] == "NUM") {
-        if (declType != "long") { reportError(); return false; }
-        dcls->child(3)->type = "long";
+        if (declType != kTypeLong) { reportError("integer initializer requires long"); return false; }
+        dcls->child(3)->type = kTypeLong;
       } else {
-        if (declType != "long*") { reportError(); return false; }
-        dcls->child(3)->type = "long*";
+        if (declType != kTypeLongPtr) { reportError("NULL initializer requires long*"); return false; }
+        dcls->child(3)->type = kTypeLongPtr;
       }
       symTab[id] = declType;
       dcl->child(1)->type = declType;
       dcls = dcls->child(0);
     }
     Node* statements = proc->child(stmtsIdx);
-    if (!typecheckStatements(statements, symTab, procTable, &err)) {
-      reportError();
+    if (!typecheckStatements(statements, symTab, procTable, err)) {
+      reportError("statement type error");
       return false;
     }
     Node* returnExpr = proc->child(retIdx);
-    string retType = typecheckExpr(returnExpr, symTab, procTable, &err);
-    if (err || retType != "long") { reportError(); return false; }
+    string retType = typecheckExpr(returnExpr, symTab, procTable, err);
+    if (err || retType != kTypeLong) { reportError("return expression must be long"); return false; }
   }
   return true;
 }
 
 // --- Print .wlp4ti (preorder, annotate expression nodes) ---
-static void printTree(const Node* n) {
+void printTree(const Node* n) {
   if (!n) return;
   if (n->isTerminal) {
-    cout << n->kind << " " << n->lexeme;
+    cout << n->kind << ' ' << n->lexeme;
     if (!n->type.empty()) cout << " : " << n->type;
-    cout << "\n";
+    cout << '\n';
     return;
   }
   cout << n->kind;
-  for (const auto& s : n->rhs) cout << " " << s;
+  for (const auto& s : n->rhs) cout << ' ' << s;
   if (isExprNonterminal(n->kind) && !n->type.empty()) cout << " : " << n->type;
-  cout << "\n";
+  cout << '\n';
   for (const auto& c : n->children) printTree(c.get());
 }
+
+}  // namespace
 
 int main() {
   cin.tie(nullptr);
@@ -449,7 +477,7 @@ int main() {
   parser.readInput();
   unique_ptr<Node> root = parser.parseOne();
   if (!root) {
-    reportError();
+    reportError("could not parse .wlp4i input");
     return 1;
   }
   if (!semanticAnalysis(root.get())) {

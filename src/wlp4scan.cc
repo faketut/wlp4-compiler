@@ -3,11 +3,18 @@
 // Uses Simplified Maximal Munch. Skips whitespace and // comments.
 
 #include <iostream>
-#include <string>
 #include <map>
 #include <stdexcept>
+#include <string>
 
-using namespace std;
+using std::cerr;
+using std::cin;
+using std::cout;
+using std::getline;
+using std::map;
+using std::out_of_range;
+using std::stoll;
+using std::string;
 
 static bool isLetter(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -114,7 +121,7 @@ int main() {
       if (it != oneChar.end() && 1 > longest) {
         longest = 1;
         bestKind = it->second;
-        bestLexeme = string(1, it->first);
+        bestLexeme = string{it->first};
       }
     }
 
@@ -129,12 +136,12 @@ int main() {
       if (numLen > 0 && numLen >= longest) {
         string numStr = input.substr(pos, numLen);
         try {
-          (void) stoll(numStr);  // throws out_of_range if overflow
+          static_cast<void>(stoll(numStr));  // throws out_of_range if overflow
           longest = numLen;
           bestKind = "NUM";
           bestLexeme = numStr;
         } catch (const out_of_range&) {
-          cerr << "ERROR: numeric value out of range" << endl;
+          cerr << "scan: numeric literal out of range: '" << numStr << "'\n";
           status = 1;
           break;
         }
@@ -156,12 +163,12 @@ int main() {
     }
 
     if (longest == 0) {
-      cerr << "ERROR: invalid token" << endl;
+      cerr << "scan: invalid token starting with '" << input[pos] << "'\n";
       status = 1;
       break;
     }
 
-    cout << bestKind << " " << bestLexeme << "\n";
+    cout << bestKind << ' ' << bestLexeme << '\n';
     pos += longest;
   }
 
