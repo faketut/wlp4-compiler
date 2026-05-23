@@ -67,6 +67,10 @@ for f in "$LINKASM" "$ARM64EMU" "$WLP4C"; do
   [[ -x "$f" ]] || { echo "missing or non-executable: $f" >&2; exit 2; }
 done
 
+# Per-invocation scratch dir so concurrent runs don't clobber each other.
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
 strip_emu() { awk '/^Program exited normally\./ {exit} {print}'; }
 x0() { grep '^x0:' "$1" | head -1; }
 
@@ -118,25 +122,25 @@ run_test() {
   [[ -n "$mode" ]] && emu+=("$mode")
 
   printf '  %-18s ' "$name"
-  if ! frontend "test/$src" > /tmp/got.wlp4ti; then
+  if ! frontend "test/$src" > "$TMP/got.wlp4ti"; then
     echo "SKIP (frontend)"; SKIP=$((SKIP+1)); return
   fi
-  [[ -s /tmp/got.wlp4ti ]] || { echo "SKIP (empty wlp4ti)"; SKIP=$((SKIP+1)); return; }
+  [[ -s "$TMP/got.wlp4ti" ]] || { echo "SKIP (empty wlp4ti)"; SKIP=$((SKIP+1)); return; }
 
-  if ! "$WLP4GEN" </tmp/got.wlp4ti 2>/dev/null | "$LINKASM" >/tmp/our.com 2>/dev/null; then
+  if ! "$WLP4GEN" <"$TMP/got.wlp4ti" 2>/dev/null | "$LINKASM" >"$TMP/our.com" 2>/dev/null; then
     echo "FAIL (wlp4gen/linkasm)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return
   fi
-  [[ -s /tmp/our.com ]] || { echo "FAIL (empty .com)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
+  [[ -s "$TMP/our.com" ]] || { echo "FAIL (empty .com)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
 
-  "${emu[@]}" /tmp/our.com "${args[@]}" 2>&1 | strip_emu > /tmp/our.out
+  "${emu[@]}" "$TMP/our.com" "${args[@]}" 2>&1 | strip_emu > "$TMP/our.out"
 
-  if ! "$WLP4C" <"test/$src" >/tmp/ref.bin 2>/dev/null; then
+  if ! "$WLP4C" <"test/$src" >"$TMP/ref.bin" 2>/dev/null; then
     echo "SKIP (wlp4c)"; SKIP=$((SKIP+1)); return
   fi
-  "${emu[@]}" /tmp/ref.bin "${args[@]}" 2>&1 | strip_emu > /tmp/ref.out
+  "${emu[@]}" "$TMP/ref.bin" "${args[@]}" 2>&1 | strip_emu > "$TMP/ref.out"
 
   local our_x0 ref_x0
-  our_x0=$(x0 /tmp/our.out); ref_x0=$(x0 /tmp/ref.out)
+  our_x0=$(x0 "$TMP/our.out"); ref_x0=$(x0 "$TMP/ref.out")
   if [[ "$our_x0" == "$ref_x0" ]]; then
     echo "PASS  $our_x0"; PASS=$((PASS+1))
   else
@@ -151,37 +155,37 @@ run_heap() {
   printf '  %-18s ' "$name"
   if [[ ! -x "$LINKER_STRIP" ]]; then echo "SKIP (no linker-striparmcom)"; SKIP=$((SKIP+1)); return; fi
   if [[ ! -f "$ALLOC_COM" ]]; then echo "SKIP (no alloc.com)"; SKIP=$((SKIP+1)); return; fi
-  if ! frontend "test/$src" > /tmp/got.wlp4ti || [[ ! -s /tmp/got.wlp4ti ]]; then
+  if ! frontend "test/$src" > "$TMP/got.wlp4ti" || [[ ! -s "$TMP/got.wlp4ti" ]]; then
     echo "SKIP (frontend)"; SKIP=$((SKIP+1)); return
   fi
-  if ! "$WLP4GEN" </tmp/got.wlp4ti 2>/dev/null | "$LINKASM" >/tmp/our.com 2>/dev/null; then
+  if ! "$WLP4GEN" <"$TMP/got.wlp4ti" 2>/dev/null | "$LINKASM" >"$TMP/our.com" 2>/dev/null; then
     echo "FAIL (gen/linkasm)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return
   fi
 
-  local link=("$LINKER_STRIP" /tmp/our.com)
+  local link=("$LINKER_STRIP" "$TMP/our.com")
   if grep -qE 'println|putchar' "test/$src"; then
     [[ -f "$PRINT_COM" ]] && link+=("$PRINT_COM")
   fi
   link+=("$ALLOC_COM")
-  "${link[@]}" > /tmp/linked.com 2>/dev/null || { echo "FAIL (link)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
+  "${link[@]}" > "$TMP/linked.com" 2>/dev/null || { echo "FAIL (link)"; FAIL=$((FAIL+1)); FAILS+=("$name"); return; }
 
-  "$ARM64EMU" /tmp/linked.com "${args[@]}" 2>&1 | strip_emu > /tmp/our.out
+  "$ARM64EMU" "$TMP/linked.com" "${args[@]}" 2>&1 | strip_emu > "$TMP/our.out"
 
-  if ! "$WLP4C" -c <"test/$src" >/tmp/ref.bin 2>/dev/null; then
+  if ! "$WLP4C" -c <"test/$src" >"$TMP/ref.bin" 2>/dev/null; then
     echo "SKIP (wlp4c -c)"; SKIP=$((SKIP+1)); return
   fi
-  local rlink=("$LINKER_STRIP" /tmp/ref.bin)
+  local rlink=("$LINKER_STRIP" "$TMP/ref.bin")
   if grep -qE 'println|putchar' "test/$src"; then
     [[ -f "$PRINT_COM" ]] && rlink+=("$PRINT_COM")
   fi
   rlink+=("$ALLOC_COM")
-  if ! "${rlink[@]}" > /tmp/ref_linked.com 2>/dev/null; then
+  if ! "${rlink[@]}" > "$TMP/ref_linked.com" 2>/dev/null; then
     echo "SKIP (ref link)"; SKIP=$((SKIP+1)); return
   fi
-  "$ARM64EMU" /tmp/ref_linked.com "${args[@]}" 2>&1 | strip_emu > /tmp/ref.out
+  "$ARM64EMU" "$TMP/ref_linked.com" "${args[@]}" 2>&1 | strip_emu > "$TMP/ref.out"
 
   local our_x0 ref_x0
-  our_x0=$(x0 /tmp/our.out); ref_x0=$(x0 /tmp/ref.out)
+  our_x0=$(x0 "$TMP/our.out"); ref_x0=$(x0 "$TMP/ref.out")
   if [[ "$our_x0" == "$ref_x0" ]]; then
     echo "PASS  $our_x0"; PASS=$((PASS+1))
   else

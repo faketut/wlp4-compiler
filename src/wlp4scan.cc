@@ -89,9 +89,24 @@ int main() {
   const size_t n = input.size();
   int status = 0;
 
+  // Issue #17 — track (line, col) so errors point at the offending byte.
+  // 'lineStart' is the byte index of the current line's first character;
+  // col = pos - lineStart + 1. Both line and col are 1-indexed for output.
+  size_t line_no = 1;
+  size_t lineStart = 0;
+  auto advancePos = [&](size_t k) {
+    for (size_t i = 0; i < k; ++i) {
+      if (input[pos + i] == '\n') { ++line_no; lineStart = pos + i + 1; }
+    }
+    pos += k;
+  };
+
   while (pos < n) {
     // Skip whitespace
-    while (pos < n && isWhitespace(input[pos])) ++pos;
+    while (pos < n && isWhitespace(input[pos])) {
+      if (input[pos] == '\n') { ++line_no; lineStart = pos + 1; }
+      ++pos;
+    }
     if (pos >= n) break;
 
     // Skip // comment (to end of line)
@@ -99,6 +114,8 @@ int main() {
       while (pos < n && input[pos] != '\n') ++pos;
       continue;
     }
+
+    const size_t col = pos - lineStart + 1;
 
     size_t longest = 0;
     string bestKind;
@@ -141,7 +158,8 @@ int main() {
           bestKind = "NUM";
           bestLexeme = numStr;
         } catch (const out_of_range&) {
-          cerr << "scan: numeric literal out of range: '" << numStr << "'\n";
+          cerr << "ERROR scan at line " << line_no << " col " << col
+               << ": numeric literal out of range: '" << numStr << "'\n";
           status = 1;
           break;
         }
@@ -163,13 +181,14 @@ int main() {
     }
 
     if (longest == 0) {
-      cerr << "scan: invalid token starting with '" << input[pos] << "'\n";
+      cerr << "ERROR scan at line " << line_no << " col " << col
+           << ": invalid token starting with '" << input[pos] << "'\n";
       status = 1;
       break;
     }
 
     cout << bestKind << ' ' << bestLexeme << '\n';
-    pos += longest;
+    advancePos(longest);
   }
 
   return status;

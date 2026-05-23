@@ -115,10 +115,16 @@ struct Parser {
 };
 
 // --- Semantic analysis helpers ---
+// Issue #17 — procedure name in scope for error context.
+static string g_curProc;
 void reportError(const string& detail) {
   // Issue #17 — keep the canonical "ERROR" token for downstream test harnesses
   // while adding stage + context after it.
-  cerr << "ERROR type: " << detail << "\n";
+  if (!g_curProc.empty()) {
+    cerr << "ERROR type in " << g_curProc << "(): " << detail << "\n";
+  } else {
+    cerr << "ERROR type: " << detail << "\n";
+  }
 }
 
 string typeFromDcl(const Node* dcl) {
@@ -374,6 +380,7 @@ bool semanticAnalysis(Node* root) {
   }
   bool err = false;
   for (Node* proc : procedureNodes) {
+    g_curProc = (proc->kind == "main") ? "wain" : proc->child(1)->lexeme;
     if (proc->kind == "main") {
       if (procTable.count("wain")) { reportError("duplicate wain"); return false; }
       string t1 = typeFromDcl(proc->child(3));
