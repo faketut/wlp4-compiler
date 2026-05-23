@@ -10,7 +10,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install g++
         run: |
@@ -51,7 +51,7 @@ jobs:
           head -5 /tmp/benchmark.csv
 
       - name: Upload benchmark CSV
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: benchmark-csv
           path: /tmp/benchmark.csv
