@@ -21,19 +21,35 @@ Assemble and link the emitted `.asm` with your environment’s ARM64 toolchain (
 
 ## Build
 
-Requires **g++** with **C++17**.
+Requires **g++** with **C++17** (or Clang).
+
+Two options — both produce the same four tools in `bin/`.
 
 ```bash
-./build-toolchain.sh
+./build-toolchain.sh                # plain g++ invocations, no extra deps
+
+# or, equivalent via CMake (>= 3.16):
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build              # runs scripts/run-tests.sh
 ```
 
-Produces `bin/wlp4scan`, `bin/wlp4parse`, `bin/wlp4type`, and `bin/wlp4gen`.
-
-To prefer these binaries in your current shell:
+To prefer the locally-built binaries in your current shell:
 
 ```bash
 source ./use-local-tools.sh
 ```
+
+## Driver
+
+`bin/wlp4` is a one-shot wrapper around the pipeline:
+
+```bash
+bin/wlp4 -S -o prog.asm prog.wlp4   # stop at assembly
+bin/wlp4 -c -o prog.com prog.wlp4   # assemble through linkasm to .com
+```
+
+On macOS, `-c` transparently routes `linkasm` (a Linux x86-64 ELF in `bin_ref/`) through `colima ssh` when colima is available.
 
 ## Documentation
 
